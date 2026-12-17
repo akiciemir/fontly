@@ -1,0 +1,25 @@
+{
+ "tag_name": "v3.5.1",
+ "assets": [
+  {
+   "name": "FiraCode.zip",
+   "browser_download_url": "https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/FiraCode.zip",
+   "size": 28602426
+  },
+  {
+   "name": "JetBrainsMono.tar.xz",
+   "browser_download_url": "https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/JetBrainsMono.tar.xz",
+   "size": 7284244
+  },
+  {
+   "name": "JetBrainsMono.zip",
+   "browser_download_url": "https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/JetBrainsMono.zip",
+   "size": 133975870
+  },
+  {
+   "name": "Meslo.zip",
+   "browser_download_url": "https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/Meslo.zip",
+   "size": 116387026
+  }
+ ]
+}
