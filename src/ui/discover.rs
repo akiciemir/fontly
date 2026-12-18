@@ -98,7 +98,13 @@ impl FontlyApp {
             ui.label(RichText::new("✓ Installed").color(super::GOOD));
         } else if font.source == Source::Other {
             ui.hyperlink_to("Source ↗", crate::catalog::page_url(font));
-        } else if ui.button("Install").clicked() {
+        } else if ui
+            .add_enabled(
+                !self.jobs.running(&super::install_label(&font.family)),
+                egui::Button::new("Install"),
+            )
+            .clicked()
+        {
             let ctx = ui.ctx().clone();
             self.install(&ctx, font.clone(), false, None);
         }

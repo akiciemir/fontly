@@ -69,6 +69,11 @@ impl Jobs {
         !self.active.is_empty()
     }
 
+    /// True while a job with exactly this label runs, so its button can stay disabled.
+    pub fn running(&self, label: &str) -> bool {
+        self.active.iter().any(|j| j.label == label)
+    }
+
     /// True when at least one job finished this frame.
     pub fn poll(&mut self) -> bool {
         let mut finished = false;

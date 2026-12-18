@@ -41,24 +41,28 @@ pub fn get_family(xml: &str) -> Option<String> {
     value_range(xml).map(|r| unescape(&xml[r]))
 }
 
-pub fn set_family(xml: Option<&str>, family: &str) -> String {
+/// Refuses a non-empty file it cannot place the option in, so the user's settings are never replaced.
+pub fn set_family(xml: Option<&str>, family: &str) -> Result<String, String> {
     let value = escape(family);
     let xml = xml.unwrap_or_default();
     if let Some(r) = value_range(xml) {
-        return format!("{}{value}{}", &xml[..r.start], &xml[r.end..]);
+        return Ok(format!("{}{value}{}", &xml[..r.start], &xml[r.end..]));
     }
     let nl = newline(xml);
     let line = format!("<option name=\"FONT_FAMILY\" value=\"{value}\" />");
     let component = "<component name=\"DefaultFont\">";
     if let Some(at) = xml.find(component) {
         let at = at + component.len();
-        return format!("{}{nl}    {line}{}", &xml[..at], &xml[at..]);
+        return Ok(format!("{}{nl}    {line}{}", &xml[..at], &xml[at..]));
     }
     let block = format!("  {component}{nl}    {line}{nl}  </component>{nl}");
     if let Some(at) = xml.find("</application>") {
-        return format!("{}{block}{}", &xml[..at], &xml[at..]);
+        return Ok(format!("{}{block}{}", &xml[..at], &xml[at..]));
     }
-    format!("<application>{nl}{block}</application>{nl}")
+    if !xml.trim().is_empty() {
+        return Err("editor-font.xml has an unexpected format; Fontly left it unchanged".into());
+    }
+    Ok(format!("<application>{nl}{block}</application>{nl}"))
 }
 
 pub fn remove_family(xml: &str) -> String {
@@ -140,7 +144,7 @@ mod tests {
     #[test]
     fn fixture_roundtrip() {
         assert_eq!(get_family(XML).as_deref(), Some("Consolas"));
-        let out = set_family(Some(XML), "Fira Code");
+        let out = set_family(Some(XML), "Fira Code").unwrap();
         assert_eq!(get_family(&out).as_deref(), Some("Fira Code"));
         assert_eq!(
             out,
@@ -151,13 +155,20 @@ mod tests {
 
     #[test]
     fn create_when_missing() {
-        let out = set_family(None, "X");
+        let out = set_family(None, "X").unwrap();
         assert_eq!(get_family(&out).as_deref(), Some("X"));
         assert!(out.contains("<component name=\"DefaultFont\">"));
         let no_option = "<application>\n  <component name=\"DefaultFont\">\n    <option name=\"FONT_SIZE\" value=\"14\" />\n  </component>\n</application>\n";
-        let out = set_family(Some(no_option), "X");
+        let out = set_family(Some(no_option), "X").unwrap();
         assert_eq!(get_family(&out).as_deref(), Some("X"));
         assert_eq!(remove_family(&out), no_option);
+        assert!(set_family(Some("  \n"), "X").is_ok());
+    }
+
+    #[test]
+    fn unknown_format_is_refused() {
+        assert!(set_family(Some("<application"), "X").is_err());
+        assert!(set_family(Some("<other>\n</other>\n"), "X").is_err());
     }
 
     #[test]
@@ -170,7 +181,7 @@ mod tests {
 
     #[test]
     fn escapes_ampersand() {
-        let out = set_family(None, "A & \"B\"");
+        let out = set_family(None, "A & \"B\"").unwrap();
         assert!(out.contains("value=\"A &amp; &quot;B&quot;\""));
         assert_eq!(get_family(&out).as_deref(), Some("A & \"B\""));
     }

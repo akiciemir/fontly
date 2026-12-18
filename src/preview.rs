@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 pub const MAX_WIDTH: usize = 4096;
 pub const TEXTURE_CAP: usize = 200;
 pub const FONT_FILE_CAP: usize = 32;
+/// CJK fonts reach tens of MB each, so the file cache is also capped by size.
+pub const FONT_FILE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
@@ -150,17 +152,17 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     pub fn put(&mut self, k: K, v: V) {
         self.tick += 1;
         self.map.insert(k, (v, self.tick));
-        while self.map.len() > self.cap {
-            let oldest = self
-                .map
-                .iter()
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(o) => self.map.remove(&o),
-                None => break,
-            };
-        }
+        while self.map.len() > self.cap && self.pop_oldest() {}
+    }
+
+    /// Drops the least recently used entry; false when empty.
+    fn pop_oldest(&mut self) -> bool {
+        let oldest = self
+            .map
+            .iter()
+            .min_by_key(|(_, (_, t))| *t)
+            .map(|(k, _)| k.clone());
+        oldest.is_some_and(|o| self.map.remove(&o).is_some())
     }
 
     pub fn len(&self) -> usize {
@@ -172,28 +174,44 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     }
 }
 
-/// Font files read on demand; only the most recently used stay in memory.
-pub struct FontFiles(Lru<PathBuf, Arc<[u8]>>);
+/// Font files read on demand; only the most recently used stay in memory, capped by count and size.
+pub struct FontFiles {
+    lru: Lru<PathBuf, Arc<[u8]>>,
+    max_bytes: usize,
+}
 
 impl Default for FontFiles {
     fn default() -> Self {
-        Self(Lru::new(FONT_FILE_CAP))
+        Self::new(FONT_FILE_CAP, FONT_FILE_BYTES)
     }
 }
 
 impl FontFiles {
+    pub fn new(cap: usize, max_bytes: usize) -> Self {
+        Self {
+            lru: Lru::new(cap),
+            max_bytes,
+        }
+    }
+
     pub fn load(&mut self, path: &Path) -> std::io::Result<Arc<[u8]>> {
-        if let Some(d) = self.0.get(&path.to_path_buf()) {
+        if let Some(d) = self.lru.get(&path.to_path_buf()) {
             return Ok(d.clone());
         }
         let data: Arc<[u8]> = std::fs::read(path)?.into();
-        self.0.put(path.to_path_buf(), data.clone());
+        self.lru.put(path.to_path_buf(), data.clone());
+        // The newest file always stays, even when it alone is over the limit.
+        while self.lru.len() > 1 && self.bytes() > self.max_bytes && self.lru.pop_oldest() {}
         Ok(data)
+    }
+
+    fn bytes(&self) -> usize {
+        self.lru.map.values().map(|(d, _)| d.len()).sum()
     }
 }
 
 type Done = Arc<Mutex<Vec<(Key, Result<Line, String>)>>>;
-type Job = (Key, Vec<(Arc<[u8]>, u32)>, Option<f32>, [u8; 4]);
+type Job = (Key, Vec<(PathBuf, u32)>, Option<f32>, [u8; 4]);
 
 /// One background thread that draws preview lines; results are collected with `poll`.
 pub struct Worker {
@@ -207,10 +225,20 @@ impl Worker {
         let done = Arc::new(Mutex::new(Vec::new()));
         let out = done.clone();
         std::thread::spawn(move || {
-            while let Ok((key, fonts, wght, color)) = rx.recv() {
+            // Files are read here, never on the UI thread.
+            let mut files = FontFiles::default();
+            while let Ok((key, paths, wght, color)) = rx.recv() {
                 let px = f32::from_bits(key.px_bits);
-                let refs: Vec<(&[u8], u32)> = fonts.iter().map(|(d, i)| (&d[..], *i)).collect();
-                let line = render(&refs, &key.text, px, wght, color);
+                let line = paths
+                    .iter()
+                    .map(|(p, i)| files.load(p).map(|d| (d, *i)))
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())
+                    .and_then(|fonts| {
+                        let refs: Vec<(&[u8], u32)> =
+                            fonts.iter().map(|(d, i)| (&d[..], *i)).collect();
+                        render(&refs, &key.text, px, wght, color)
+                    });
                 if let Ok(mut v) = out.lock() {
                     v.push((key, line));
                 }
@@ -221,13 +249,7 @@ impl Worker {
     }
 
     /// `fonts` is a fallback chain: each character comes from the first font that has it.
-    pub fn request(
-        &self,
-        key: Key,
-        fonts: Vec<(Arc<[u8]>, u32)>,
-        wght: Option<f32>,
-        color: [u8; 4],
-    ) {
+    pub fn request(&self, key: Key, fonts: Vec<(PathBuf, u32)>, wght: Option<f32>, color: [u8; 4]) {
         let _ = self.tx.send((key, fonts, wght, color));
     }
 
@@ -306,6 +328,26 @@ mod tests {
             "both {b} full {f} ext {}",
             ink(&ext_only)
         );
+    }
+
+    #[test]
+    fn font_files_capped_by_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p: Vec<PathBuf> = (0..3)
+            .map(|i| tmp.path().join(format!("{i}.ttf")))
+            .collect();
+        for f in &p {
+            std::fs::write(f, [0u8; 100]).unwrap();
+        }
+        let mut files = FontFiles::new(10, 250);
+        for f in &p {
+            files.load(f).unwrap();
+        }
+        assert_eq!(files.lru.len(), 2);
+        assert!(files.bytes() <= 250);
+        let mut tiny = FontFiles::new(10, 50);
+        tiny.load(&p[0]).unwrap();
+        assert_eq!(tiny.lru.len(), 1, "newest stays even when over the limit");
     }
 
     #[test]

@@ -80,6 +80,12 @@ pub fn check_length(done: u64, total: Option<u64>) -> Result<(), String> {
     }
 }
 
+/// True for an error from `get_text`/`download` that is an HTTP 404, not a network failure.
+pub fn is_not_found(err: &str) -> bool {
+    // ureq formats a status error as "http status: 404".
+    err.ends_with("http status: 404")
+}
+
 pub fn part_path(dest: &Path) -> PathBuf {
     let mut p = dest.as_os_str().to_owned();
     p.push(".part");
@@ -110,6 +116,21 @@ mod tests {
     use std::fs;
 
     const SAMPLE: &[u8] = include_bytes!("../tests/fixtures/sample.ttf");
+
+    #[test]
+    fn not_found_is_only_404() {
+        let url = "https://x/METADATA.pb";
+        let e404 = format!("{url}: {}", ureq::Error::StatusCode(404));
+        assert!(is_not_found(&e404));
+        assert!(!is_not_found(&format!(
+            "{url}: {}",
+            ureq::Error::StatusCode(500)
+        )));
+        assert!(!is_not_found(&format!(
+            "{url}: {}",
+            ureq::Error::HostNotFound
+        )));
+    }
 
     #[test]
     fn short_body_is_error() {

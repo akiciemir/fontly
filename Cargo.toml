@@ -1,6 +1,6 @@
 [package]
 name = "fontly"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Find fonts online, install them in one click and make them the default in your editors, terminal and Windows."
 license = "GPL-3.0-only"

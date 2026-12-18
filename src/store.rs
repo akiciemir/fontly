@@ -54,15 +54,34 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String
 
 /// Writes next to the target and renames, so a crash never leaves half a file.
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
+    write_atomic(path, text.as_bytes())
+}
+
+/// Load, change and save under one process-wide lock, so two background jobs never lose each other's write.
+pub fn update_json<T: Serialize + DeserializeOwned + Default>(
+    path: &Path,
+    f: impl FnOnce(&mut T),
+) -> Result<(), String> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut value: T = load_json(path)?;
+    f(&mut value);
+    save_json(path, &value).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes next to the target and renames, so a crash never leaves half a file.
+pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 pub fn now() -> u64 {

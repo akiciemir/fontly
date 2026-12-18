@@ -54,12 +54,18 @@ pub fn register(
             .collect();
         plan.push((src, fonts_dir.join(name), names));
     }
-    let conflicts: Vec<String> = plan
+    let mut conflicts: Vec<String> = plan
         .iter()
         .flat_map(|(_, _, names)| names)
         .filter(|n| reg.get(USER_FONTS, n).is_some() || reg.get(SYSTEM_FONTS, n).is_some())
         .cloned()
         .collect();
+    // A file of the same name would be overwritten even when no registry name matches.
+    conflicts.extend(
+        plan.iter()
+            .filter(|(_, dest, _)| dest.exists())
+            .map(|(_, dest, _)| dest.display().to_string()),
+    );
     if !conflicts.is_empty() && !overwrite {
         return Err(InstallError::Conflict(conflicts));
     }
@@ -181,14 +187,20 @@ fn download_google(
     cancel: &AtomicBool,
 ) -> Result<Vec<PathBuf>, String> {
     let folder = catalog::google_folder(&font.family);
-    let (dir, pb) = catalog::LICENSE_DIRS
-        .iter()
-        .find_map(|dir| {
-            net::get_text(&catalog::metadata_url(dir, &folder))
-                .ok()
-                .map(|pb| (*dir, pb))
-        })
-        .ok_or_else(|| format!("{} was not found in google/fonts", font.family))?;
+    let mut found = None;
+    for dir in catalog::LICENSE_DIRS {
+        match net::get_text(&catalog::metadata_url(dir, &folder)) {
+            Ok(pb) => {
+                found = Some((dir, pb));
+                break;
+            }
+            // Only a 404 means "try the next licence folder"; anything else (offline, timeout) is the real error.
+            Err(e) if net::is_not_found(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let (dir, pb) =
+        found.ok_or_else(|| format!("{} was not found in google/fonts", font.family))?;
     let names = catalog::metadata_files(&pb);
     if names.is_empty() {
         return Err(format!("{} lists no font files", font.family));
@@ -268,25 +280,30 @@ pub fn install_catalog_font(
                 font.family
             )));
         }
-        Source::Google => (download_google(font, &dl, progress, cancel)?, "google"),
+        Source::Google => (download_google(font, &dl, progress, cancel), "google"),
         Source::Nerd { zip_url } => (
-            download_nerd(font, zip_url, &dl, progress, cancel)?,
+            download_nerd(font, zip_url, &dl, progress, cancel),
             "nerd-fonts",
         ),
     };
-    let installed = register(&files, &user_fonts_dir(), reg, overwrite)?;
-    activate(&installed);
+    let result = files
+        .map_err(InstallError::Other)
+        .and_then(|files| register(&files, &user_fonts_dir(), reg, overwrite));
+    // Downloads are only a staging area: drop them on success, failure and cancel alike.
     let _ = fs::remove_dir_all(&dl);
+    let _ = fs::remove_file(dl.with_extension("zip"));
+    let installed = result?;
+    activate(&installed);
     let record = InstallRecord {
         family: font.family.clone(),
         files: installed,
         source: source.into(),
         date: store::now(),
     };
-    let mut all: FontlyInstalls = store::load_json(&paths.installed_by_fontly)?;
-    all.fonts.retain(|r| r.family != record.family);
-    all.fonts.push(record.clone());
-    store::save_json(&paths.installed_by_fontly, &all).map_err(|e| e.to_string())?;
+    store::update_json(&paths.installed_by_fontly, |all: &mut FontlyInstalls| {
+        all.fonts.retain(|r| r.family != record.family);
+        all.fonts.push(record.clone());
+    })?;
     Ok(record)
 }
 
@@ -342,6 +359,22 @@ mod tests {
         register(&[src], &fonts, &mut reg, true).unwrap();
         assert_eq!(reg.get(SYSTEM_FONTS, &value_name()).unwrap(), "jbm.ttf");
         assert!(reg.get(USER_FONTS, &value_name()).is_some());
+    }
+
+    #[test]
+    fn same_named_file_reports_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, fonts) = setup(tmp.path());
+        let dest = fonts.join("JetBrainsMono[wght].ttf");
+        fs::create_dir_all(&fonts).unwrap();
+        fs::write(&dest, b"theirs").unwrap();
+        let mut reg = MemReg::default();
+        assert_eq!(
+            register(std::slice::from_ref(&src), &fonts, &mut reg, false),
+            Err(InstallError::Conflict(vec![dest.display().to_string()]))
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"theirs");
+        assert!(reg.0.is_empty());
     }
 
     #[test]

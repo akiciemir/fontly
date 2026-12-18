@@ -27,9 +27,18 @@ impl Paths {
 
     /// `%USERPROFILE%\.config\aea\.fontly`
     pub fn from_env() -> Self {
-        let home = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_default();
+        Self::under_home(&home())
+    }
+
+    /// The data folder of the user whose profile is `home`.
+    pub fn under_home(home: &std::path::Path) -> Self {
         Self::new(home.join(".config").join("aea").join(".fontly"))
     }
+}
+
+/// `%USERPROFILE%` of the user running this process.
+pub fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default()
 }

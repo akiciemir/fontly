@@ -133,10 +133,8 @@ fn read_file(t: &Target) -> Result<Option<String>, String> {
 }
 
 fn write_file(t: &Target, text: &str) -> Result<(), String> {
-    if let Some(dir) = t.file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&t.file, text).map_err(|e| format!("{}: {e}", t.file.display()))
+    crate::store::write_atomic(&t.file, text.as_bytes())
+        .map_err(|e| format!("{}: {e}", t.file.display()))
 }
 
 fn json_path(kind: &Kind) -> Option<&'static [&'static str]> {
@@ -158,6 +156,33 @@ pub fn read(t: &Target) -> Result<Option<String>, String> {
     })
 }
 
+/// The raw JSON text of a font setting that exists but is not a string (`null`, a number).
+pub fn read_raw(t: &Target) -> Result<Option<String>, String> {
+    let (Some(text), Some(path)) = (read_file(t)?, json_path(&t.kind)) else {
+        return Ok(None);
+    };
+    Ok(crate::jsonc::get(&text, path)
+        .map(|r| text[r].to_string())
+        .filter(|v| !v.starts_with('"')))
+}
+
+/// Puts back a value read by `read_raw`, in place of whatever the setting holds now.
+pub fn write_raw(t: &Target, raw: &str) -> Result<(), String> {
+    let path = json_path(&t.kind).ok_or("not a JSON settings file")?;
+    let text = read_file(t)?.unwrap_or_else(|| "{}".into());
+    let new = match crate::jsonc::get(&text, path) {
+        Some(r) => format!("{}{raw}{}", &text[..r.start], &text[r.end..]),
+        // The key is gone: restore it as a string first, then swap in the raw value.
+        None => {
+            let with = crate::jsonc::set_string(&text, path, "")
+                .map_err(|e| format!("{}: {e}", t.file.display()))?;
+            let r = crate::jsonc::get(&with, path).ok_or("setting not found")?;
+            format!("{}{raw}{}", &with[..r.start], &with[r.end..])
+        }
+    };
+    write_file(t, &new)
+}
+
 pub fn write(t: &Target, value: &str) -> Result<(), String> {
     let text = read_file(t)?;
     let new = match json_path(&t.kind) {
@@ -169,7 +194,8 @@ pub fn write(t: &Target, value: &str) -> Result<(), String> {
             crate::jsonc::set_string(&text, path, value)
                 .map_err(|e| format!("{}: {e}", t.file.display()))?
         }
-        None => jetbrains::set_family(text.as_deref(), value),
+        None => jetbrains::set_family(text.as_deref(), value)
+            .map_err(|e| format!("{}: {e}", t.file.display()))?,
     };
     write_file(t, &new)
 }

@@ -168,16 +168,21 @@ impl FontlyApp {
                 "Restoring the Windows font"
             };
             self.jobs.start(ctx, label.into(), move |_| {
-                let mut args = vec!["--system-font".to_string()];
-                match &family {
-                    Some(f) => args.extend(["apply".to_string(), f.clone()]),
-                    None => {
-                        args.push("restore".into());
-                        if remove_copied {
-                            args.push("--remove-copied".into());
-                        }
-                    }
-                }
+                use crate::sysfont::Cmd;
+                // Resolved here, as the signed-in user; the elevated copy may be another account.
+                let home = crate::paths::home();
+                let cmd = match &family {
+                    Some(f) => Cmd::Apply {
+                        family: f.clone(),
+                        home,
+                        files: crate::sysfont::user_files(&crate::reg::WinReg, f),
+                    },
+                    None => Cmd::Restore {
+                        home,
+                        remove_copied,
+                    },
+                };
+                let args = crate::sysfont::cli_args(&cmd);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let err_file = paths.backups.join("system-font-error.txt");
                 let _ = std::fs::remove_file(&err_file);

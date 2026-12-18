@@ -157,7 +157,7 @@ Her değişiklikten önce ayar dosyasının tam bir kopyası `%USERPROFILE%\.con
 > [!WARNING]
 > Bu Microsoft'un desteklemediği bir ayardır. Bazı uygulamalarda metin taşabilir. Oturumu kapatıp açmanız gerekir. Her zaman geri alabilirsiniz.
 
-v0.1.0 sürüm exe'sinde bu özellik, sanal makinede denenene kadar yoktur; yalnızca varsayılan özelliklerle kaynaktan yapılan derlemelerde bulunur (`cargo build --release` ya da `install.ps1 -FromSource`).
+Sürüm exe'lerinde bu özellik, sanal makinede denenene kadar yoktur; yalnızca varsayılan özelliklerle kaynaktan yapılan derlemelerde bulunur (`cargo build --release` ya da `install.ps1 -FromSource`).
 
 Set as default > Windows UI font… yönetici izni ister, gerekirse fontu `C:\Windows\Fonts` klasörüne kopyalar ve `FontSubstitutes` kayıt defteri anahtarıyla Segoe UI ile Segoe UI Variable'ı bu fonta yönlendirir. Emoji ve sembol fontlarına dokunulmaz. Eski değerler önce kaydedilir; ayrıca Masaüstü'ne ve yedek klasörüne `fontly-restore-system-font.reg` yazılır: Fontly açılmasa bile çift tıklayarak değişikliği geri alabilirsiniz. Defaults sayfasındaki Restore aynı işi yapar ve kopyalanan fontu da kaldırabilir.
 
@@ -181,7 +181,7 @@ Set as default > Windows UI font… yönetici izni ister, gerekirse fontu `C:\Wi
 - [x] VS Code, Windows Terminal ve JetBrains IDE'leri için geri alınabilir varsayılanlar
 - [x] Fontly'siz geri alınabilen `.reg` dosyasıyla Windows arayüz fontu
 - [ ] Daha fazla uygulama (Office, Notepad++, Obsidian)
-- [ ] İlk herkese açık sürüm
+- [x] İlk herkese açık sürüm
 
 Önerilen özelliklerin (ve bilinen sorunların) tam listesi için [açık issue'lara](https://github.com/akiciemir/fontly/issues) bakın.
 

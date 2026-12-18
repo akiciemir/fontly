@@ -21,7 +21,7 @@ use crate::defaults::{self, Defaults};
 use crate::install::{self, InstallError};
 use crate::installed::{self, Family, Scope};
 use crate::paths::Paths;
-use crate::preview::{self, FontFiles, Key, Lru, Worker};
+use crate::preview::{self, Key, Lru, Worker};
 use crate::reg::WinReg;
 use crate::store::{self, FontlyInstalls, Settings};
 use crate::targets::{self, Kind, Target};
@@ -36,6 +36,7 @@ const BG: Color32 = Color32::from_rgb(0x1e, 0x1f, 0x22);
 const SIDE: Color32 = Color32::from_rgb(0x25, 0x26, 0x2a);
 const TEXT: [u8; 4] = [0xe8, 0xe8, 0xec, 0xff];
 const DEBOUNCE: Duration = Duration::from_millis(150);
+const PREVIEW_RETRY: Duration = Duration::from_secs(30);
 pub(crate) const MAX_COMPARE: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,9 +128,10 @@ struct Previews {
     textures: Lru<Key, TextureHandle>,
     pending: HashSet<Key>,
     failed: HashSet<Key>,
-    files: FontFiles,
     /// Catalog preview files by `id-weight-style`; missing while being fetched.
     catalog: HashMap<String, PreviewFiles>,
+    /// When a catalog preview fetch failed; it is tried again after `PREVIEW_RETRY`.
+    catalog_failed_at: HashMap<String, Instant>,
     fetching: HashSet<String>,
     changed_at: Instant,
 }
@@ -186,7 +188,7 @@ impl FontlyApp {
                 textures: Lru::new(preview::TEXTURE_CAP),
                 pending: HashSet::new(),
                 failed: HashSet::new(),
-                files: FontFiles::default(),
+                catalog_failed_at: HashMap::new(),
                 catalog: HashMap::new(),
                 fetching: HashSet::new(),
                 changed_at: Instant::now() - DEBOUNCE,
@@ -230,6 +232,11 @@ impl FontlyApp {
                 Msg::Installed(f) => self.installed = Some(f),
                 Msg::PreviewFiles(k, r) => {
                     self.previews.fetching.remove(&k);
+                    if r.is_err() {
+                        self.previews
+                            .catalog_failed_at
+                            .insert(k.clone(), Instant::now());
+                    }
                     self.previews.catalog.insert(k, r);
                 }
                 Msg::Dialog(d) => self.dialog = Some(d),
@@ -370,6 +377,19 @@ impl FontlyApp {
                         .chain(ext.clone())
                         .map(|p| (p, 0))
                         .collect())),
+                    Some(Err(_))
+                        if self
+                            .previews
+                            .catalog_failed_at
+                            .get(&key)
+                            .is_some_and(|t| t.elapsed() > PREVIEW_RETRY) =>
+                    {
+                        // A network hiccup must not hide the preview for the whole session.
+                        self.previews.catalog.remove(&key);
+                        self.previews.catalog_failed_at.remove(&key);
+                        ctx.request_repaint();
+                        None
+                    }
                     Some(Err(e)) => Some(Err(e.clone())),
                     None => {
                         if !self.previews.fetching.contains(&key)
@@ -436,19 +456,8 @@ impl FontlyApp {
         if self.previews.pending.contains(&key) {
             return;
         }
-        let loaded: Result<Vec<_>, _> = files
-            .iter()
-            .map(|(p, i)| self.previews.files.load(p).map(|d| (d, *i)))
-            .collect();
-        match loaded {
-            Ok(fonts) => {
-                self.previews.pending.insert(key.clone());
-                self.previews.worker.request(key, fonts, wght, TEXT);
-            }
-            Err(_) => {
-                self.previews.failed.insert(key);
-            }
-        }
+        self.previews.pending.insert(key.clone());
+        self.previews.worker.request(key, files, wght, TEXT);
     }
 
     // ---------- actions ----------
@@ -460,8 +469,11 @@ impl FontlyApp {
         overwrite: bool,
         then_default: Option<Target>,
     ) {
+        let label = install_label(&font.family);
+        if self.jobs.running(&label) {
+            return;
+        }
         let (paths, tx) = (self.paths.clone(), self.tx.clone());
-        let label = format!("Installing {}", font.family);
         self.jobs.start(ctx, label, move |p| {
             let progress = |d, t| p.set(d, t);
             match install::install_catalog_font(
@@ -536,10 +548,10 @@ impl FontlyApp {
         self.jobs.start(ctx, format!("Removing {name}"), move |_| {
             install::deactivate(&files);
             let delayed = install::unregister(&files, &dir, &mut WinReg)?;
-            let mut all: FontlyInstalls = store::load_json(&paths.installed_by_fontly)?;
-            all.fonts
-                .retain(|r| !r.files.iter().any(|f| files.contains(f)));
-            store::save_json(&paths.installed_by_fontly, &all).map_err(|e| e.to_string())?;
+            store::update_json(&paths.installed_by_fontly, |all: &mut FontlyInstalls| {
+                all.fonts
+                    .retain(|r| !r.files.iter().any(|f| files.contains(f)));
+            })?;
             Ok(if delayed.is_empty() {
                 format!("{name} removed")
             } else {
@@ -715,6 +727,11 @@ pub(crate) fn category_label(c: Category) -> &'static str {
         Category::Nerd => "Nerd Fonts",
         Category::Other => "Other",
     }
+}
+
+/// The job label of an install; also how the Install button knows its own job is running.
+fn install_label(family: &str) -> String {
+    format!("Installing {family}")
 }
 
 /// The family name Windows will know the installed files by.

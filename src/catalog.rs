@@ -150,7 +150,12 @@ pub fn metadata_files(pb: &str) -> Vec<String> {
     for line in pb.lines() {
         if let Some(rest) = line.trim().strip_prefix("filename:") {
             let name = rest.trim().trim_matches('"').to_string();
-            if !name.is_empty() && !out.contains(&name) {
+            // A bare file name only: the name becomes a local path, so no folders or `..`.
+            let bare = std::path::Path::new(&name)
+                .file_name()
+                .is_some_and(|f| f == name.as_str())
+                && !name.contains(['/', '\\', ':']);
+            if bare && !out.contains(&name) {
                 out.push(name);
             }
         }
@@ -295,6 +300,12 @@ mod tests {
             file_url("ofl", "jetbrainsmono", "JetBrainsMono[wght].ttf"),
             "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf"
         );
+    }
+
+    #[test]
+    fn metadata_files_skips_paths() {
+        let pb = "fonts {\n  filename: \"../evil.ttf\"\n}\nfonts {\n  filename: \"a\\\\b.ttf\"\n}\nfonts {\n  filename: \"C:x.ttf\"\n}\nfonts {\n  filename: \"..\"\n}\nfonts {\n  filename: \"Ok.ttf\"\n}\n";
+        assert_eq!(metadata_files(pb), ["Ok.ttf"]);
     }
 
     #[test]

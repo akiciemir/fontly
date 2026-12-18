@@ -151,14 +151,20 @@ pub fn copy_to_windows(
     Ok(out)
 }
 
-fn user_files(reg: &dyn Reg, family: &str) -> Vec<PathBuf> {
+fn has_family(path: &Path, family: &str) -> bool {
+    fs::read(path).is_ok_and(|data| {
+        fontfile::read_faces(&data)
+            .is_ok_and(|faces| faces.iter().any(|f| f.family.eq_ignore_ascii_case(family)))
+    })
+}
+
+/// The current user's per-user font files of `family`, from HKCU.
+/// Call it in the normal process: the elevated one may run as another account with another HKCU.
+pub fn user_files(reg: &dyn Reg, family: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for (_, value) in reg.values(USER_FONTS) {
         let path = PathBuf::from(value);
-        let Ok(data) = fs::read(&path) else { continue };
-        let ok = fontfile::read_faces(&data)
-            .is_ok_and(|faces| faces.iter().any(|f| f.family.eq_ignore_ascii_case(family)));
-        if ok && !out.contains(&path) {
+        if has_family(&path, family) && !out.contains(&path) {
             out.push(path);
         }
     }
@@ -179,12 +185,14 @@ pub(crate) fn in_system(reg: &dyn Reg, windir: &Path, family: &str) -> bool {
         })
 }
 
-/// What `fontly.exe --system-font apply <family>` does in the elevated process.
+/// What `fontly.exe --system-font apply <family> ...` does in the elevated process.
+/// `files` are the user's font files, found by the normal process (see `user_files`).
 pub fn apply_cli(
     paths: &Paths,
     reg: &mut dyn Reg,
     windir: &Path,
     family: &str,
+    files: &[PathBuf],
     desktop: Option<&Path>,
 ) -> Result<(), String> {
     if backup_path(paths).exists() {
@@ -198,7 +206,12 @@ pub fn apply_cli(
     let copied = if in_system(reg, windir, family) {
         Vec::new()
     } else {
-        let files = user_files(reg, family);
+        // Only files that really hold this family; the elevated copy trusts nothing else it is given.
+        let files: Vec<PathBuf> = files
+            .iter()
+            .filter(|f| has_family(f, family))
+            .cloned()
+            .collect();
         if files.is_empty() {
             return Err(format!("{family} is not installed"));
         }
@@ -273,7 +286,12 @@ pub fn run_elevated(args: &[&str]) -> Result<i32, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let params = args
         .iter()
-        .map(|a| format!("\"{}\"", a.replace('"', "")))
+        .map(|a| {
+            let a = a.replace('"', "");
+            // Trailing backslashes would escape the closing quote; doubling them keeps them literal.
+            let tail = a.len() - a.trim_end_matches('\\').len();
+            format!("\"{a}{}\"", "\\".repeat(tail))
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let verb = wide("runas");
@@ -302,26 +320,103 @@ pub fn run_elevated(args: &[&str]) -> Result<i32, String> {
     Ok(code as i32)
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Cmd {
+    Apply {
+        family: String,
+        home: PathBuf,
+        files: Vec<PathBuf>,
+    },
+    Restore {
+        home: PathBuf,
+        remove_copied: bool,
+    },
+}
+
+const USAGE: &str = "usage: --system-font apply <family> --home <dir> [--file <path>]... | restore --home <dir> [--remove-copied]";
+
+/// The arguments the normal process passes, so the elevated one uses that user's folders.
+pub fn cli_args(cmd: &Cmd) -> Vec<String> {
+    let mut a = vec!["--system-font".to_string()];
+    match cmd {
+        Cmd::Apply {
+            family,
+            home,
+            files,
+        } => {
+            a.extend(["apply".into(), family.clone()]);
+            a.extend(["--home".into(), home.to_string_lossy().into_owned()]);
+            for f in files {
+                a.extend(["--file".into(), f.to_string_lossy().into_owned()]);
+            }
+        }
+        Cmd::Restore {
+            home,
+            remove_copied,
+        } => {
+            a.extend(["restore".into(), "--home".into()]);
+            a.push(home.to_string_lossy().into_owned());
+            if *remove_copied {
+                a.push("--remove-copied".into());
+            }
+        }
+    }
+    a
+}
+
+/// Parses the arguments after `--system-font`. `--home` is required: the elevated process may run
+/// as an administrator account whose `%USERPROFILE%` and HKCU are not the user's.
+pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
+    let mut home = None;
+    let mut files = Vec::new();
+    let mut remove_copied = false;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--home" => home = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
+            "--file" => files.push(PathBuf::from(it.next().ok_or(USAGE)?)),
+            "--remove-copied" => remove_copied = true,
+            _ => rest.push(a.as_str()),
+        }
+    }
+    let home = home.ok_or(USAGE)?;
+    match rest.as_slice() {
+        ["apply", family] => Ok(Cmd::Apply {
+            family: family.to_string(),
+            home,
+            files,
+        }),
+        ["restore"] => Ok(Cmd::Restore {
+            home,
+            remove_copied,
+        }),
+        _ => Err(USAGE.into()),
+    }
+}
+
 /// Entry for `fontly.exe --system-font ...`; returns the process exit code.
 pub fn run_cli(args: &[String]) -> i32 {
-    let paths = Paths::from_env();
+    let cmd = parse_cli(args);
+    // Errors go where the normal process reads them; without --home that is this account's folder.
+    let home = match &cmd {
+        Ok(Cmd::Apply { home, .. } | Cmd::Restore { home, .. }) => home.clone(),
+        Err(_) => crate::paths::home(),
+    };
+    let paths = Paths::under_home(&home);
     let mut reg = crate::reg::WinReg;
-    let desktop = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Desktop"));
-    let result = match args.first().map(String::as_str) {
-        Some("apply") if args.len() >= 2 => apply_cli(
+    let desktop = home.join("Desktop");
+    let result = cmd.and_then(|cmd| match cmd {
+        Cmd::Apply { family, files, .. } => apply_cli(
             &paths,
             &mut reg,
             &crate::installed::windir(),
-            &args[1],
-            desktop.as_deref().filter(|d| d.is_dir()),
+            &family,
+            &files,
+            Some(desktop.as_path()).filter(|d| d.is_dir()),
         ),
-        Some("restore") => restore_cli(
-            &paths,
-            &mut reg,
-            args.iter().any(|a| a == "--remove-copied"),
-        ),
-        _ => Err("usage: --system-font apply <family> | restore [--remove-copied]".into()),
-    };
+        Cmd::Restore { remove_copied, .. } => restore_cli(&paths, &mut reg, remove_copied),
+    });
     match result {
         Ok(()) => {
             crate::install::broadcast_font_change();
@@ -468,8 +563,18 @@ mod tests {
         )
         .unwrap();
         let before = reg.clone();
+        let files = user_files(&reg, "JetBrains Mono");
+        assert_eq!(files, vec![user_font.clone()]);
 
-        apply_cli(&paths, &mut reg, &windir, "JetBrains Mono", Some(&desktop)).unwrap();
+        apply_cli(
+            &paths,
+            &mut reg,
+            &windir,
+            "JetBrains Mono",
+            &files,
+            Some(&desktop),
+        )
+        .unwrap();
         let copied = windir.join("Fonts").join("JetBrainsMono[wght].ttf");
         assert!(copied.exists());
         assert_eq!(reg.get(SUBSTITUTES, "Segoe UI").unwrap(), "JetBrains Mono");
@@ -478,7 +583,7 @@ mod tests {
         let d: Defaults = store::load_json(&paths.defaults).unwrap();
         assert_eq!(d.system_files, vec![copied.clone()]);
 
-        assert!(apply_cli(&paths, &mut reg, &windir, "JetBrains Mono", None).is_err());
+        assert!(apply_cli(&paths, &mut reg, &windir, "JetBrains Mono", &files, None).is_err());
 
         restore_cli(&paths, &mut reg, true).unwrap();
         assert_eq!(reg, before);
@@ -494,8 +599,46 @@ mod tests {
         let paths = Paths::new(tmp.path().join(".fontly"));
         let mut reg = windows_reg();
         let before = reg.clone();
-        assert!(apply_cli(&paths, &mut reg, tmp.path(), "Nope Sans", None).is_err());
+        assert!(apply_cli(&paths, &mut reg, tmp.path(), "Nope Sans", &[], None).is_err());
         assert_eq!(reg, before);
+    }
+
+    #[test]
+    fn cli_apply_ignores_files_of_other_families() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".fontly"));
+        let windir = tmp.path().join("win");
+        fs::create_dir_all(windir.join("Fonts")).unwrap();
+        let font = tmp.path().join("jbm.ttf");
+        fs::write(&font, SAMPLE).unwrap();
+        let mut reg = windows_reg();
+        let before = reg.clone();
+        assert!(apply_cli(&paths, &mut reg, &windir, "Nope Sans", &[font], None).is_err());
+        assert_eq!(reg, before);
+        assert!(!windir.join("Fonts").join("jbm.ttf").exists());
+    }
+
+    #[test]
+    fn cli_args_roundtrip_and_need_home() {
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let apply = Cmd::Apply {
+            family: "JetBrains Mono".into(),
+            home: PathBuf::from(r"C:\Users\std"),
+            files: vec![PathBuf::from(r"C:\Users\std\a.ttf")],
+        };
+        let restore = Cmd::Restore {
+            home: PathBuf::from(r"C:\Users\std"),
+            remove_copied: true,
+        };
+        for cmd in [apply, restore] {
+            let args = cli_args(&cmd);
+            assert_eq!(args[0], "--system-font");
+            assert_eq!(parse_cli(&args[1..]).unwrap(), cmd);
+        }
+        assert!(parse_cli(&s(&["apply", "X"])).is_err());
+        assert!(parse_cli(&s(&["restore"])).is_err());
+        assert!(parse_cli(&s(&["apply", "X", "--home"])).is_err());
+        assert!(parse_cli(&s(&["apply", "--home", "C:\\h"])).is_err());
     }
 
     /// A MemReg whose Nth `set` call fails once (0-based), like a single access-denied value.
@@ -539,7 +682,7 @@ mod tests {
         let (windir, reg) = system_jbm(tmp.path());
         let before = reg.clone();
         let mut failing = FailReg(reg, 2);
-        assert!(apply_cli(&paths, &mut failing, &windir, "JetBrains Mono", None).is_err());
+        assert!(apply_cli(&paths, &mut failing, &windir, "JetBrains Mono", &[], None).is_err());
         assert_eq!(failing.0, before);
         assert!(!backup_path(&paths).exists());
         assert!(!paths.backups.join(REG_FILE).exists());
@@ -551,7 +694,7 @@ mod tests {
         let paths = Paths::new(tmp.path().join(".fontly"));
         let (windir, mut reg) = system_jbm(tmp.path());
         let before = reg.clone();
-        assert!(apply_cli(&paths, &mut reg, &windir, "Segoe UI Variable", None).is_err());
+        assert!(apply_cli(&paths, &mut reg, &windir, "Segoe UI Variable", &[], None).is_err());
         assert_eq!(reg, before);
     }
 

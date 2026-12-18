@@ -16,6 +16,9 @@ pub const KEEP_BACKUPS: usize = 10;
 pub struct Record {
     /// `None` means the setting did not exist before Fontly.
     pub original: Option<String>,
+    /// A non-string value (`null`, a number) that was there before, kept as raw JSON text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_raw: Option<String>,
     pub last_written: String,
     pub date: u64,
 }
@@ -45,6 +48,7 @@ pub fn apply(paths: &Paths, t: &Target, family: &str) -> Result<(), String> {
     let mut d: Defaults = store::load_json(&paths.defaults)?;
     backup(paths, t)?;
     let current = targets::read(t)?;
+    let raw = targets::read_raw(t)?;
     let value = match t.kind {
         Kind::VsCode | Kind::VsCodeTerminal => {
             vscode::prepend(current.as_deref().unwrap_or_default(), family)
@@ -54,6 +58,7 @@ pub fn apply(paths: &Paths, t: &Target, family: &str) -> Result<(), String> {
     targets::write(t, &value)?;
     let rec = d.targets.entry(t.id.clone()).or_insert(Record {
         original: current,
+        original_raw: raw,
         last_written: String::new(),
         date: 0,
     });
@@ -74,9 +79,10 @@ pub fn undo(paths: &Paths, t: &Target, force: bool) -> Result<Undo, String> {
         return Ok(Undo::Changed { current });
     }
     backup(paths, t)?;
-    match &rec.original {
-        Some(v) => targets::write(t, v)?,
-        None => targets::clear(t)?,
+    match (&rec.original, &rec.original_raw) {
+        (Some(v), _) => targets::write(t, v)?,
+        (None, Some(raw)) => targets::write_raw(t, raw)?,
+        (None, None) => targets::clear(t)?,
     }
     d.targets.remove(&t.id);
     save(paths, &d)?;
@@ -130,12 +136,16 @@ pub fn backup(paths: &Paths, t: &Target) -> Result<(), String> {
     Ok(())
 }
 
-/// Targets whose current Fontly value names this family.
+/// Targets whose current Fontly value names this family (a whole entry of the font list, not a substring).
 pub fn uses_family(d: &Defaults, family: &str) -> Vec<String> {
-    let want = family.to_lowercase();
     d.targets
         .iter()
-        .filter(|(_, r)| r.last_written.to_lowercase().contains(&want))
+        .filter(|(_, r)| {
+            r.last_written
+                .split(',')
+                .map(|n| n.trim().trim_matches(['\'', '"']).trim())
+                .any(|n| n.eq_ignore_ascii_case(family))
+        })
         .map(|(id, _)| id.clone())
         .collect()
 }
@@ -253,6 +263,7 @@ mod tests {
             "vscode".into(),
             Record {
                 original: None,
+                original_raw: None,
                 last_written: "'JetBrains Mono', Consolas".into(),
                 date: 0,
             },
@@ -261,11 +272,33 @@ mod tests {
             "terminal".into(),
             Record {
                 original: None,
-                last_written: "Hack".into(),
+                original_raw: None,
+                last_written: "JetBrainsMono Nerd Font Mono".into(),
                 date: 0,
             },
         );
         assert_eq!(uses_family(&d, "jetbrains mono"), ["vscode"]);
+        assert_eq!(
+            uses_family(&d, "JetBrainsMono Nerd Font Mono"),
+            ["terminal"]
+        );
+        assert!(uses_family(&d, "JetBrainsMono Nerd Font").is_empty());
         assert!(uses_family(&d, "Fira Code").is_empty());
+    }
+
+    #[test]
+    fn undo_restores_non_string_value() {
+        for raw in ["null", "14"] {
+            let text =
+                format!("{{\n    \"editor.fontFamily\": {raw},\n    \"editor.fontSize\": 14\n}}\n");
+            let (_tmp, paths, t) = setup(Some(&text));
+            apply(&paths, &t, "JetBrains Mono").unwrap();
+            assert_eq!(
+                targets::read(&t).unwrap().as_deref(),
+                Some("'JetBrains Mono'")
+            );
+            assert_eq!(undo(&paths, &t, false).unwrap(), Undo::Done);
+            assert_eq!(fs::read_to_string(&t.file).unwrap(), text, "{raw}");
+        }
     }
 }

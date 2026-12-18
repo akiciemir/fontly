@@ -157,7 +157,7 @@ Before each change a full copy of the settings file goes to `%USERPROFILE%\.conf
 > [!WARNING]
 > This setting is not supported by Microsoft. Text may overflow in some apps. You need to sign out and back in. You can always undo it.
 
-The v0.1.0 release build leaves this feature out until it has been tried on a virtual machine; it is only in builds made from source with the default features (`cargo build --release`, or `install.ps1 -FromSource`).
+Release builds leave this feature out until it has been tried on a virtual machine; it is only in builds made from source with the default features (`cargo build --release`, or `install.ps1 -FromSource`).
 
 Set as default > Windows UI font… asks for administrator permission, copies the font into `C:\Windows\Fonts` when needed and points Segoe UI and Segoe UI Variable to it through the `FontSubstitutes` registry key. Emoji and symbol fonts are left alone. The old values are saved first, and `fontly-restore-system-font.reg` is written to your Desktop and to the backups folder: double-click it to undo the change even if Fontly no longer opens. Restore on the Defaults page does the same and can also remove the copied font.
 
@@ -181,7 +181,7 @@ Set as default > Windows UI font… asks for administrator permission, copies th
 - [x] Defaults for VS Code, Windows Terminal and JetBrains IDEs with undo
 - [x] Windows UI font with a stand-alone `.reg` undo
 - [ ] More apps (Office, Notepad++, Obsidian)
-- [ ] First public release
+- [x] First public release
 
 See the [open issues](https://github.com/akiciemir/fontly/issues) for a full list of proposed features (and known issues).
 

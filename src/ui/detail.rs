@@ -54,7 +54,8 @@ impl FontlyApp {
         let mut chars = Vec::new();
         let mut data = Vec::new();
         for (path, index) in &files {
-            if let Ok(d) = self.previews.files.load(path) {
+            // Read once per selection change, not per frame.
+            if let Ok(d) = std::fs::read(path) {
                 chars.extend(fontfile::chars(&d, *index));
                 data.push((d, *index));
             }

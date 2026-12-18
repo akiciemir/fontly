@@ -50,7 +50,7 @@ impl Reg for MemReg {
 pub struct WinReg;
 
 mod win {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
         REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
@@ -114,10 +114,12 @@ mod win {
     pub fn values(k: &Key) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let mut i = 0;
+        let mut cap = 4096;
         loop {
+            // 16 383 characters is the registry's own limit for a value name.
             let mut name = vec![0u16; 16_384];
             let mut name_len = name.len() as u32;
-            let mut data = vec![0u16; 4096];
+            let mut data = vec![0u16; cap];
             let mut data_len = (data.len() * 2) as u32;
             let mut kind = 0;
             let rc = unsafe {
@@ -132,6 +134,11 @@ mod win {
                     &mut data_len,
                 )
             };
+            if rc == ERROR_MORE_DATA {
+                // A long value must not end the listing; read the same index again with room for it.
+                cap = data_len as usize / 2 + 1;
+                continue;
+            }
             if rc != ERROR_SUCCESS {
                 break;
             }
@@ -212,10 +219,11 @@ impl Reg for WinReg {
     }
 
     fn delete(&mut self, key: &str, name: &str) -> Result<(), String> {
-        match win::open(key, true) {
-            Ok(k) => win::delete(&k, name),
-            Err(_) => Ok(()),
+        // A missing key has nothing to delete; a key we can read but not write is a real error.
+        if win::open(key, false).is_err() {
+            return Ok(());
         }
+        win::delete(&win::open(key, true)?, name)
     }
 }
 
